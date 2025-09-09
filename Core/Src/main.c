@@ -53,14 +53,11 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-static char uart_txbuf[256];
 uint8_t usb_rx_buffer[256];
 uint8_t usb_tx_buffer[256];
 volatile uint8_t usb_rx_flag = 0;
 uint32_t usb_rx_length = 0;
 
-// QMC6309传感器实例
-QMC6309_t qmc6309;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -131,28 +128,25 @@ int main(void)
     HAL_GPIO_WritePin(LEDG_GPIO_Port, LEDG_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LEDB_GPIO_Port, LEDB_Pin, GPIO_PIN_SET);
 
-    HAL_Delay(1000);
+    HAL_Delay(5000);
 
-    // 发送USB启动消息
     USB_Send_String("\r\n=== STM32H7 QMC6309 Sensor ===\r\n");
-
-    // 初始化全部QMC6309
     Sensor_QMC6309_Init_All();
-  /* USER CODE END 2 */
+    HAL_Delay(100);
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
+    /* USER CODE END 2 */
+
+    /* Infinite loop */
+    /* USER CODE BEGIN WHILE */
     while (1)
   {
-
-    Sensor_QMC6309_ReadAll_Pipeline_DMA();
-    HAL_Delay(200);
-    
-    // 备用方案：如果 DMA 有问题，可以改回普通模式：
-    // for (uint8_t ch = 1; ch < 7; ch++) {
-    //     Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
-    //     Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
-    // }
+    for (uint8_t ch = 1; ch < 7; ch++) 
+    {
+        Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
+        Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
+    }
+    HAL_GPIO_TogglePin(LEDG_GPIO_Port, LEDG_Pin);
+    // HAL_Delay(200);
   }
     /* USER CODE END WHILE */
 

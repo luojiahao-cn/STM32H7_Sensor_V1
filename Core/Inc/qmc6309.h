@@ -24,9 +24,4 @@ HAL_StatusTypeDef QMC6309_ReadMagData(QMC6309_t *q, QMC6309_MagData_t *out);
 HAL_StatusTypeDef QMC6309_ReadStatus(QMC6309_t *q, uint8_t *status);
 uint8_t QMC6309_IsDataReady(QMC6309_t *q);
 
-// DMA模式函数
-HAL_StatusTypeDef QMC6309_ReadMagData_DMA(QMC6309_t *dev, QMC6309_MagData_t *data);
-HAL_StatusTypeDef QMC6309_StartRead_DMA(QMC6309_t *dev);
-HAL_StatusTypeDef QMC6309_GetResult_DMA(QMC6309_t *dev, QMC6309_MagData_t *data);
-
 #endif
