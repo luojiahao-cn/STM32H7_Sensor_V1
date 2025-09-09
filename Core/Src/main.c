@@ -29,6 +29,7 @@
 /* USER CODE BEGIN Includes */
 #include "sensor_qmc6309.h"
 #include "tca9548.h"
+#include "icm42670.h"
 #include <stdio.h>
 #include <string.h>
 #include "usbd_cdc_if.h"
@@ -130,23 +131,24 @@ int main(void)
 
     HAL_Delay(5000);
 
-    USB_Send_String("\r\n=== STM32H7 QMC6309 Sensor ===\r\n");
     Sensor_QMC6309_Init_All();
-    HAL_Delay(100);
 
     /* USER CODE END 2 */
 
     /* Infinite loop */
     /* USER CODE BEGIN WHILE */
+
     while (1)
   {
-    for (uint8_t ch = 1; ch < 7; ch++) 
-    {
-        Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
-        Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
-    }
+    // 读取QMC6309磁力计数据 (所有通道)
+    // for (uint8_t ch = 1; ch < 7; ch++) 
+    // {
+    //     Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
+    //     Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
+    // }
+
     HAL_GPIO_TogglePin(LEDG_GPIO_Port, LEDG_Pin);
-    // HAL_Delay(200);
+    HAL_Delay(50);
   }
     /* USER CODE END WHILE */
 
