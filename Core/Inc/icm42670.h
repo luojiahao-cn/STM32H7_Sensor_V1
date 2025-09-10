@@ -18,3 +18,5 @@ typedef struct
 
 HAL_StatusTypeDef ICM42670_Init(icm42670_t *icm);
 HAL_StatusTypeDef ICM42670_ReadRaw(icm42670_t *icm, icm42670_raw_t *out);
+
+void ICM42670_ReadAndPrint(icm42670_t *icm);

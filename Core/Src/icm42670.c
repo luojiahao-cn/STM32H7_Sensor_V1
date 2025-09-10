@@ -69,3 +69,18 @@ HAL_StatusTypeDef ICM42670_ReadRaw(icm42670_t *icm, icm42670_raw_t *out)
     out->gz = (int16_t)((b[12] << 8) | b[13]);
     return HAL_OK;
 }
+
+void ICM42670_ReadAndPrint(icm42670_t *icm)
+{
+    icm42670_raw_t d;
+    if (ICM42670_ReadRaw(icm, &d) == HAL_OK)
+    {
+        // 与QMC打印风格一致的简洁一行
+        printf("3,%d,%d,%d,%d,%d,%d,%d\r\n",
+               d.ax, d.ay, d.az, d.gx, d.gy, d.gz, d.temp);
+    }
+    else
+    {
+        printf("ICM42670 read error\r\n");
+    }
+}

@@ -122,3 +122,33 @@ void Sensor_QMC6309_ReadAndPrint(I2C_HandleTypeDef *hi2c, uint8_t tca_ch_mask)
             USB_Send_String(line);
     }
 }
+
+int Sensor_QMC6309_ReadToCSV(I2C_HandleTypeDef *hi2c, uint8_t tca_ch_mask,
+                             char *out_line, size_t out_size)
+{
+    if (!out_line || out_size < 32)
+        return 0;
+
+    QMC6309_Instance_t *inst = find_or_alloc_qmc(hi2c, tca_ch_mask);
+    if (inst == NULL)
+        return 0;
+    if (!inst->inited)
+    {
+        Sensor_QMC6309_Init(hi2c, tca_ch_mask);
+        if (!inst->inited)
+            return 0;
+    }
+
+    if (qmc_select_bus(hi2c, tca_ch_mask) != HAL_OK)
+        return 0;
+
+    QMC6309_MagData_t m;
+    if (QMC6309_ReadMagData(&inst->qmc, &m) != HAL_OK)
+        return 0;
+
+    int n = snprintf(out_line, out_size, "%d,%d,%lu,%d,%d,%d\r\n",
+                     (hi2c == &hi2c1 ? 1 : 2),
+                     __builtin_ctz(tca_ch_mask),
+                     (unsigned long)HAL_GetTick(), m.x, m.y, m.z);
+    return (n > 0) ? n : 0;
+}
