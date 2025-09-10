@@ -59,6 +59,13 @@ uint8_t usb_tx_buffer[256];
 volatile uint8_t usb_rx_flag = 0;
 uint32_t usb_rx_length = 0;
 
+icm42670_raw_t imu;
+icm42670_t icm = {
+    .hspi = &hspi1,
+    .cs_port = SPI1_CS_GPIO_Port,
+    .cs_pin = SPI1_CS_Pin
+};
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -125,6 +132,7 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
+
     HAL_GPIO_WritePin(LEDR_GPIO_Port, LEDR_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LEDG_GPIO_Port, LEDG_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LEDB_GPIO_Port, LEDB_Pin, GPIO_PIN_SET);
@@ -132,23 +140,44 @@ int main(void)
     HAL_Delay(5000);
 
     Sensor_QMC6309_Init_All();
+    if (ICM42670_Init(&icm) != HAL_OK)
+    {
+        printf("ICM init FAILED\r\n");
+        Error_Handler();
+    }
+    else
+    {
+        printf("ICM init OK (WHO=0x67)\r\n");
+    }
 
-    /* USER CODE END 2 */
+  /* USER CODE END 2 */
 
-    /* Infinite loop */
-    /* USER CODE BEGIN WHILE */
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
 
     while (1)
   {
     // 读取QMC6309磁力计数据 (所有通道)
-    // for (uint8_t ch = 1; ch < 7; ch++) 
-    // {
-    //     Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
-    //     Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
-    // }
+    for (uint8_t ch = 1; ch < 7; ch++) 
+    {
+        Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
+        Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
+    }
+
+    
+    if (ICM42670_ReadRaw(&icm, &imu) == HAL_OK)
+    {
+        // 原始计数直接打印（先确认动作正确；换算物理量可后续再加）
+        printf("ACC: %6d %6d %6d | GYR: %6d %6d %6d | TEMP: %6d\r\n",
+               imu.ax, imu.ay, imu.az, imu.gx, imu.gy, imu.gz, imu.temp);
+    }
+    else
+    {
+        printf("IMU read error\r\n");
+    }
 
     HAL_GPIO_TogglePin(LEDG_GPIO_Port, LEDG_Pin);
-    HAL_Delay(50);
+    // HAL_Delay(50);
   }
     /* USER CODE END WHILE */
 

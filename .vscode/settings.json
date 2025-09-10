@@ -4,6 +4,7 @@
         "gpio.h": "c",
         "stm32h7xx_hal_def.h": "c",
         "string.h": "c",
-        "qmc6309.h": "c"
+        "qmc6309.h": "c",
+        "stm32h7xx_hal.h": "c"
     }
 }

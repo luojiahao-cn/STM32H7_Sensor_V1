@@ -1,63 +1,66 @@
 #include "icm42670.h"
+#include <string.h>
 
 static inline void CS_L(icm42670_t *c) { HAL_GPIO_WritePin(c->cs_port, c->cs_pin, GPIO_PIN_RESET); }
 static inline void CS_H(icm42670_t *c) { HAL_GPIO_WritePin(c->cs_port, c->cs_pin, GPIO_PIN_SET); }
 
+/* 单寄存器/突发读写：在同一次 CS 低电平的事务内完成（符合集成电路时序） */
 static HAL_StatusTypeDef spi_rw(icm42670_t *c, uint8_t reg, uint8_t *buf, uint16_t n, uint8_t rd)
 {
-    uint8_t hdr = rd ? (0x80 | (reg & 0x7F)) : (reg & 0x7F); // MSB=1 读
-    CS_L(c);
+    uint8_t hdr = rd ? (uint8_t)(0x80 | (reg & 0x7F)) : (uint8_t)(reg & 0x7F);
     HAL_StatusTypeDef st;
-    if (HAL_SPI_Transmit(c->hspi, &hdr, 1, 10) != HAL_OK)
+    CS_L(c);
+    if (HAL_SPI_Transmit(c->hspi, &hdr, 1, 100) != HAL_OK)
     {
         CS_H(c);
         return HAL_ERROR;
     }
-    st = rd ? HAL_SPI_Receive(c->hspi, buf, n, 10)
-            : HAL_SPI_Transmit(c->hspi, buf, n, 10);
+    st = rd ? HAL_SPI_Receive(c->hspi, buf, n, 100) : HAL_SPI_Transmit(c->hspi, buf, n, 100);
     CS_H(c);
     return st;
 }
 static HAL_StatusTypeDef w8(icm42670_t *c, uint8_t reg, uint8_t v) { return spi_rw(c, reg, &v, 1, 0); }
+static HAL_StatusTypeDef r1(icm42670_t *c, uint8_t reg, uint8_t *v) { return spi_rw(c, reg, v, 1, 1); }
 static HAL_StatusTypeDef rN(icm42670_t *c, uint8_t reg, uint8_t *buf, uint16_t n) { return spi_rw(c, reg, buf, n, 1); }
 
 HAL_StatusTypeDef ICM42670_Init(icm42670_t *icm)
 {
-    // ★SPI1 必须 8-bit 数据宽度、Mode 0 或 3；本芯片寄存器 DEVICE_CONFIG.bit0=0 表示支持 Mode0/3
-    // 1) 软件复位（SIGNAL_PATH_RESET. SOFT_RESET_DEVICE_CONFIG=1）
+    /* 1) 软件复位 */
     if (w8(icm, 0x02, 0x10) != HAL_OK)
-        return HAL_ERROR; //
+        return HAL_ERROR;
     HAL_Delay(30);
 
-    // 2) 选择 4-wire SPI & 保持 Mode0/3 (DEVICE_CONFIG = 0x04)
+    /* 2) 接口配置：4-wire SPI + Mode0/3 */
     if (w8(icm, 0x01, 0x04) != HAL_OK)
-        return HAL_ERROR; //
+        return HAL_ERROR;
 
-    // 3) 校验 WHO_AM_I = 0x67
+    /* 3) 核对芯片 ID */
     uint8_t who = 0;
-    if (rN(icm, 0x75, &who, 1) != HAL_OK || who != 0x67)
-        return HAL_ERROR; //
+    if (r1(icm, 0x75, &who) != HAL_OK || who != 0x67)
+        return HAL_ERROR;
 
-    // 4) 量程与 ODR：陀螺 ±1000 dps，ODR=200 Hz；加速度 ±4g，ODR=200 Hz
-    if (w8(icm, 0x20, (1 << 5) | 0x08) != HAL_OK)
-        return HAL_ERROR; //
-    if (w8(icm, 0x21, (2 << 5) | 0x08) != HAL_OK)
-        return HAL_ERROR; //
+    /* 4) 量程/ODR：GYRO=±1000 dps, ODR=200 Hz；ACC=±4 g, ODR=200 Hz */
+    if (w8(icm, 0x20, (1u << 5) | 0x08) != HAL_OK)
+        return HAL_ERROR; // GYRO_CONFIG0
+    if (w8(icm, 0x21, (2u << 5) | 0x08) != HAL_OK)
+        return HAL_ERROR; // ACCEL_CONFIG0
 
-    // 5) 打开 6-axis 低噪声模式 (PWR_MGMT0: GYRO_MODE=11, ACCEL_MODE=11)
+    /* 5) 打开六轴低噪声模式 */
     if (w8(icm, 0x1F, 0x0F) != HAL_OK)
-        return HAL_ERROR; //
-    HAL_Delay(45);        // 陀螺上电最短时间建议                                       //
+        return HAL_ERROR; // PWR_MGMT0
+    HAL_Delay(45);
+
     return HAL_OK;
 }
 
 HAL_StatusTypeDef ICM42670_ReadRaw(icm42670_t *icm, icm42670_raw_t *out)
 {
-    // 连续读 TEMP(0x09..0x0A)+ACCEL(0x0B..0x10)+GYRO(0x11..0x16)
+    /* 连续读 TEMP(0x09..0x0A)+ACC(0x0B..0x10)+GYR(0x11..0x16) 共14字节 */
     uint8_t b[14];
-    if (rN(icm, 0x09, b, sizeof(b)) != HAL_OK)
-        return HAL_ERROR;                      //
-    out->temp = (int16_t)((b[0] << 8) | b[1]); // 公式见数据手册
+    if (rN(icm, 0x09, b, sizeof b) != HAL_OK)
+        return HAL_ERROR;
+
+    out->temp = (int16_t)((b[0] << 8) | b[1]);
     out->ax = (int16_t)((b[2] << 8) | b[3]);
     out->ay = (int16_t)((b[4] << 8) | b[5]);
     out->az = (int16_t)((b[6] << 8) | b[7]);
