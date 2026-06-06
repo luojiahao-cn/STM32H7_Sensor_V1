@@ -1,4 +1,6 @@
 #include "icm42670.h"
+#include "binary_writer.h"
+#include <stdio.h>
 #include <string.h>
 
 static inline void CS_L(icm42670_t *c) { HAL_GPIO_WritePin(c->cs_port, c->cs_pin, GPIO_PIN_RESET); }
@@ -68,6 +70,48 @@ HAL_StatusTypeDef ICM42670_ReadRaw(icm42670_t *icm, icm42670_raw_t *out)
     out->gy = (int16_t)((b[10] << 8) | b[11]);
     out->gz = (int16_t)((b[12] << 8) | b[13]);
     return HAL_OK;
+}
+
+int ICM42670_ReadToBinary(icm42670_t *icm, uint8_t *out, size_t out_size,
+                          uint32_t *seq, uint32_t *frames,
+                          uint32_t *skipped, uint32_t *errors)
+{
+    uint8_t payload[14];
+    size_t poff = 0;
+    size_t off = 0;
+    icm42670_raw_t d;
+
+    if (icm == NULL || out == NULL || seq == NULL)
+        return 0;
+
+    if (ICM42670_ReadRaw(icm, &d) != HAL_OK)
+    {
+        if (errors != NULL)
+            (*errors)++;
+        (void)BinaryWriter_AppendError(out, out_size, &off, (*seq)++, HAL_GetTick(),
+                                       BINARY_ERR_SOURCE_ICM, 1U, 0U);
+        return (int)off;
+    }
+
+    BinaryWriter_PutI16(payload, &poff, d.ax);
+    BinaryWriter_PutI16(payload, &poff, d.ay);
+    BinaryWriter_PutI16(payload, &poff, d.az);
+    BinaryWriter_PutI16(payload, &poff, d.gx);
+    BinaryWriter_PutI16(payload, &poff, d.gy);
+    BinaryWriter_PutI16(payload, &poff, d.gz);
+    BinaryWriter_PutI16(payload, &poff, d.temp);
+
+    if (!BinaryWriter_AppendFrame(out, out_size, &off, BINARY_FRAME_TYPE_ICM,
+                                  (*seq)++, HAL_GetTick(), payload, (uint16_t)poff))
+    {
+        if (skipped != NULL)
+            (*skipped)++;
+        return 0;
+    }
+    if (frames != NULL)
+        (*frames)++;
+
+    return (int)off;
 }
 
 void ICM42670_ReadAndPrint(icm42670_t *icm)

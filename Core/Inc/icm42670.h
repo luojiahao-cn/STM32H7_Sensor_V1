@@ -1,5 +1,6 @@
 #pragma once
 #include "stm32h7xx_hal.h"
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct
@@ -18,5 +19,8 @@ typedef struct
 
 HAL_StatusTypeDef ICM42670_Init(icm42670_t *icm);
 HAL_StatusTypeDef ICM42670_ReadRaw(icm42670_t *icm, icm42670_raw_t *out);
+int ICM42670_ReadToBinary(icm42670_t *icm, uint8_t *out, size_t out_size,
+                          uint32_t *seq, uint32_t *frames,
+                          uint32_t *skipped, uint32_t *errors);
 
 void ICM42670_ReadAndPrint(icm42670_t *icm);

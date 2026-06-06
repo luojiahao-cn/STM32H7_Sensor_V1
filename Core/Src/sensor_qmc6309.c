@@ -8,8 +8,10 @@
 #include "i2c.h"
 #include "usart.h"
 #include "qmc6309.h"
+#include "sensor_qmc6309.h"
 #include "tca9548.h"
 #include "usbd_cdc_if.h"
+#include "binary_writer.h"
 
 extern void USB_Send_String(char *str);
 
@@ -93,6 +95,18 @@ void Sensor_QMC6309_Init_All(void)
     }
 }
 
+uint8_t Sensor_QMC6309_GetCount(void)
+{
+    uint8_t count = 0;
+
+    for (uint8_t i = 0; i < QMC_TOTAL_NUM; i++)
+    {
+        if (g_qmc_list[i].inited)
+            count++;
+    }
+    return count;
+}
+
 // 轮询读取一次（独立访问每个QMC实例）
 void Sensor_QMC6309_ReadAndPrint(I2C_HandleTypeDef *hi2c, uint8_t tca_ch_mask)
 {
@@ -151,4 +165,112 @@ int Sensor_QMC6309_ReadToCSV(I2C_HandleTypeDef *hi2c, uint8_t tca_ch_mask,
                      __builtin_ctz(tca_ch_mask),
                      (unsigned long)HAL_GetTick(), m.x, m.y, m.z);
     return (n > 0) ? n : 0;
+}
+
+int Sensor_QMC6309_ReadArray(qmc6309_sample_t *samples, uint8_t max_samples)
+{
+    uint8_t count = 0;
+
+    if (samples == NULL || max_samples == 0U)
+        return 0;
+
+    for (uint8_t ch = 1; ch < 7 && count < max_samples; ch++)
+    {
+        I2C_HandleTypeDef *buses[2] = {&hi2c1, &hi2c2};
+        for (uint8_t bi = 0; bi < 2 && count < max_samples; bi++)
+        {
+            uint8_t mask = (uint8_t)(1U << ch);
+            QMC6309_Instance_t *inst = find_or_alloc_qmc(buses[bi], mask);
+            qmc6309_sample_t *s = &samples[count];
+
+            memset(s, 0, sizeof(*s));
+            s->sensor_id = (uint8_t)(count + 1U);
+            s->bus = (uint8_t)(bi + 1U);
+            s->channel = ch;
+            s->mask = mask;
+
+            if (inst == NULL)
+            {
+                count++;
+                continue;
+            }
+            if (!inst->inited)
+            {
+                Sensor_QMC6309_Init(buses[bi], mask);
+            }
+            if (inst->inited && qmc_select_bus(buses[bi], mask) == HAL_OK)
+            {
+                QMC6309_MagData_t m;
+                if (QMC6309_ReadMagData(&inst->qmc, &m) == HAL_OK)
+                {
+                    s->x = m.x;
+                    s->y = m.y;
+                    s->z = m.z;
+                    s->ok = 1U;
+                }
+            }
+            count++;
+        }
+    }
+
+    return count;
+}
+
+int Sensor_QMC6309_ReadArrayToBinary(uint8_t *out, size_t out_size, uint32_t *seq,
+                                     uint32_t *frames, uint32_t *skipped,
+                                     uint32_t *errors)
+{
+    qmc6309_sample_t samples[QMC_TOTAL_NUM];
+    uint8_t payload[3U + QMC_TOTAL_NUM * 11U];
+    size_t poff = 0;
+    size_t off = 0;
+    uint16_t bitmap = 0U;
+    int count;
+
+    if (out == NULL || seq == NULL)
+        return 0;
+
+    count = Sensor_QMC6309_ReadArray(samples, QMC_TOTAL_NUM);
+    if (count <= 0)
+    {
+        if (errors != NULL)
+            (*errors)++;
+        (void)BinaryWriter_AppendError(out, out_size, &off, (*seq)++, HAL_GetTick(),
+                                       BINARY_ERR_SOURCE_QMC, 1U, 0U);
+        return (int)off;
+    }
+
+    BinaryWriter_PutU8(payload, &poff, (uint8_t)count);
+    for (int i = 0; i < count; i++)
+    {
+        if (samples[i].ok != 0U)
+            bitmap |= (uint16_t)(1U << i);
+    }
+    BinaryWriter_PutU16(payload, &poff, bitmap);
+
+    for (int i = 0; i < count; i++)
+    {
+        BinaryWriter_PutU8(payload, &poff, samples[i].sensor_id);
+        BinaryWriter_PutU8(payload, &poff, samples[i].bus);
+        BinaryWriter_PutU8(payload, &poff, samples[i].mask);
+        BinaryWriter_PutI16(payload, &poff, samples[i].x);
+        BinaryWriter_PutI16(payload, &poff, samples[i].y);
+        BinaryWriter_PutI16(payload, &poff, samples[i].z);
+        BinaryWriter_PutU8(payload, &poff, samples[i].ok);
+        BinaryWriter_PutU8(payload, &poff, samples[i].ok ? 0U : 1U);
+    }
+
+    if (!BinaryWriter_AppendFrame(out, out_size, &off, BINARY_FRAME_TYPE_QMC_ARRAY,
+                                  (*seq)++, HAL_GetTick(), payload, (uint16_t)poff))
+    {
+        if (skipped != NULL)
+            (*skipped)++;
+        return 0;
+    }
+    if (frames != NULL)
+        (*frames)++;
+    if (errors != NULL && bitmap != ((uint16_t)((1U << count) - 1U)))
+        (*errors)++;
+
+    return (int)off;
 }

@@ -30,9 +30,12 @@
 #include "sensor_qmc6309.h"
 #include "tca9548.h"
 #include "icm42670.h"
+#include "binary_writer.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "usbd_cdc_if.h"
+#include "usbd_cdc.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -65,6 +68,16 @@ icm42670_t icm = {
     .cs_port = SPI1_CS_GPIO_Port,
     .cs_pin = SPI1_CS_Pin};
 
+static uint32_t g_binary_seq = 0U;
+static uint32_t g_qmc_frames = 0U;
+static uint32_t g_icm_frames = 0U;
+static uint32_t g_skipped = 0U;
+static uint32_t g_errors = 0U;
+static uint32_t g_last_stats_ms = 0U;
+static uint32_t g_led_activity_until_ms = 0U;
+static uint32_t g_led_error_until_ms = 0U;
+static uint32_t g_led_next_update_ms = 0U;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -76,18 +89,510 @@ static void MPU_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-// USB CDC发送字符串
-void USB_Send_String(char *str)
+#ifndef SENSOR_OUTPUT_FORMAT
+#define SENSOR_OUTPUT_FORMAT SENSOR_OUTPUT_FORMAT_BINARY
+#endif
+
+#define QMC_ARRAY_OUTPUT_HZ 200U
+#define ICM_OUTPUT_HZ 200U
+#define TRIG_AUTO_DEFAULT_HZ 100U
+#define TRIG_AUTO_MIN_HZ 1U
+#define TRIG_AUTO_MAX_HZ 500U
+#define LED_ACTIVE GPIO_PIN_RESET
+#define LED_INACTIVE GPIO_PIN_SET
+#define LED_ACTIVITY_MS 80U
+#define LED_ERROR_MS 2000U
+#define LED_UPDATE_MS 50U
+
+typedef enum {
+    RT_STRATEGY_IDLE = 0,
+    RT_STRATEGY_CONT,
+    RT_STRATEGY_TRIG,
+    RT_STRATEGY_TRIG_AUTO
+} runtime_strategy_t;
+
+#define RT_SENSOR_QMC 0x01U
+#define RT_SENSOR_ICM 0x02U
+#define RT_SENSOR_ALL (RT_SENSOR_QMC | RT_SENSOR_ICM)
+
+typedef struct {
+    runtime_strategy_t strategy;
+    uint8_t sensor_mask;
+    uint32_t trigger_hz;
+    uint32_t next_qmc_cycle;
+    uint32_t next_icm_cycle;
+    uint32_t next_trigger_cycle;
+    uint8_t qmc_initialized;
+    uint8_t icm_initialized;
+    uint8_t manual_trigger_pending;
+} runtime_state_t;
+
+static runtime_state_t g_rt = {
+    .strategy = RT_STRATEGY_IDLE,
+    .sensor_mask = 0U,
+    .trigger_hz = TRIG_AUTO_DEFAULT_HZ
+};
+
+extern USBD_HandleTypeDef hUsbDeviceFS;
+
+static int USB_CDC_IsBusy(void)
 {
-    CDC_Transmit_FS((uint8_t *)str, strlen(str));
+    USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+    return (hcdc != NULL && hcdc->TxState != 0U);
 }
 
-// printf 重定向到 USB CDC
+static void USB_Send_Buffer(const uint8_t *buf, uint16_t len)
+{
+    uint16_t sent = 0U;
+
+    while (sent < len)
+    {
+        uint16_t chunk = (uint16_t)(len - sent);
+        uint32_t start = HAL_GetTick();
+
+        while (USB_CDC_IsBusy())
+        {
+            if ((HAL_GetTick() - start) > 100U)
+            {
+                g_skipped++;
+                return;
+            }
+        }
+
+        start = HAL_GetTick();
+        while (CDC_Transmit_FS((uint8_t *)(buf + sent), chunk) == USBD_BUSY)
+        {
+            if ((HAL_GetTick() - start) > 100U)
+            {
+                g_skipped++;
+                return;
+            }
+        }
+        sent = (uint16_t)(sent + chunk);
+    }
+}
+
+static int USB_Wait_TxReady(uint32_t timeout_ms)
+{
+    uint32_t start = HAL_GetTick();
+
+    while (USB_CDC_IsBusy())
+    {
+        if ((HAL_GetTick() - start) > timeout_ms)
+        {
+            g_skipped++;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void USB_Send_String(char *str)
+{
+    size_t len = strlen(str);
+    if (len > UINT16_MAX)
+        len = UINT16_MAX;
+    USB_Send_Buffer((const uint8_t *)str, (uint16_t)len);
+}
+
+static void USB_Send_Raw(const uint8_t *buf, uint16_t len)
+{
+    USB_Send_Buffer(buf, len);
+}
+
 int _write(int file, char *ptr, int len)
 {
-    // HAL_UART_Transmit(&huart1, (uint8_t *)ptr, len, 1000);
-    CDC_Transmit_FS((uint8_t *)ptr, len);
+    (void)file;
+    if (len > 0)
+    {
+        int left = len;
+        while (left > 0)
+        {
+            uint16_t chunk = (left > UINT16_MAX) ? UINT16_MAX : (uint16_t)left;
+            USB_Send_Buffer((const uint8_t *)ptr, chunk);
+            ptr += chunk;
+            left -= chunk;
+        }
+    }
     return len;
+}
+
+static void Main_DWT_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static int Main_DWT_Due(uint32_t *next_cycle, uint32_t period_cycles)
+{
+    uint32_t now = DWT->CYCCNT;
+
+    if (*next_cycle == 0U)
+    {
+        *next_cycle = now;
+    }
+    if ((int32_t)(now - *next_cycle) < 0)
+    {
+        return 0;
+    }
+
+    *next_cycle += period_cycles;
+    if ((int32_t)(now - *next_cycle) >= 0)
+    {
+        *next_cycle = now + period_cycles;
+    }
+    return 1;
+}
+
+static void Runtime_SendLine(const char *line)
+{
+    char out[160];
+    int n = snprintf(out, sizeof(out), "%s\r\n", line);
+    if (n > 0)
+    {
+        USB_Send_String(out);
+    }
+}
+
+static void Runtime_SetLed(uint8_t red_on, uint8_t green_on, uint8_t blue_on)
+{
+    HAL_GPIO_WritePin(LEDR_GPIO_Port, LEDR_Pin, red_on ? LED_ACTIVE : LED_INACTIVE);
+    HAL_GPIO_WritePin(LEDG_GPIO_Port, LEDG_Pin, green_on ? LED_ACTIVE : LED_INACTIVE);
+    HAL_GPIO_WritePin(LEDB_GPIO_Port, LEDB_Pin, blue_on ? LED_ACTIVE : LED_INACTIVE);
+}
+
+static void Runtime_MarkActivity(void)
+{
+    g_led_activity_until_ms = HAL_GetTick() + LED_ACTIVITY_MS;
+}
+
+static void Runtime_MarkError(void)
+{
+    g_led_error_until_ms = HAL_GetTick() + LED_ERROR_MS;
+}
+
+static void Runtime_UpdateLed(void)
+{
+    uint32_t now = HAL_GetTick();
+
+    if ((int32_t)(now - g_led_next_update_ms) < 0)
+        return;
+    g_led_next_update_ms = now + LED_UPDATE_MS;
+
+    if ((int32_t)(now - g_led_error_until_ms) < 0)
+    {
+        Runtime_SetLed(((now / 100U) & 1U) == 0U, 0U, 0U);
+        return;
+    }
+
+    if ((int32_t)(now - g_led_activity_until_ms) < 0)
+    {
+        Runtime_SetLed(0U, 1U, 0U);
+        return;
+    }
+
+    switch (g_rt.strategy)
+    {
+    case RT_STRATEGY_IDLE:
+        Runtime_SetLed(0U, 0U, ((now / 1000U) & 1U) == 0U);
+        break;
+    case RT_STRATEGY_CONT:
+        Runtime_SetLed(0U, 1U, 0U);
+        break;
+    case RT_STRATEGY_TRIG:
+        Runtime_SetLed(0U, 0U, 1U);
+        break;
+    case RT_STRATEGY_TRIG_AUTO:
+        Runtime_SetLed(0U, 1U, 1U);
+        break;
+    default:
+        Runtime_SetLed(1U, 0U, 0U);
+        break;
+    }
+}
+
+static const char *Runtime_StrategyName(runtime_strategy_t strategy)
+{
+    switch (strategy)
+    {
+    case RT_STRATEGY_IDLE: return "IDLE";
+    case RT_STRATEGY_CONT: return "CONT";
+    case RT_STRATEGY_TRIG: return "TRIG";
+    case RT_STRATEGY_TRIG_AUTO: return "TRIG_AUTO";
+    default: return "?";
+    }
+}
+
+static const char *Runtime_SensorName(uint8_t mask)
+{
+    switch (mask)
+    {
+    case RT_SENSOR_QMC: return "QMC";
+    case RT_SENSOR_ICM: return "ICM";
+    case RT_SENSOR_ALL: return "ALL";
+    case 0U: return "NONE";
+    default: return "CUSTOM";
+    }
+}
+
+static void Runtime_Uppercase(char *s)
+{
+    while (*s != '\0')
+    {
+        if (*s >= 'a' && *s <= 'z')
+            *s = (char)(*s - ('a' - 'A'));
+        s++;
+    }
+}
+
+static int Runtime_ParseSensors(const char *s, uint8_t *mask)
+{
+    if (strcmp(s, "QMC") == 0 || strcmp(s, "MAG") == 0)
+        *mask = RT_SENSOR_QMC;
+    else if (strcmp(s, "ICM") == 0 || strcmp(s, "IMU") == 0)
+        *mask = RT_SENSOR_ICM;
+    else if (strcmp(s, "ALL") == 0)
+        *mask = RT_SENSOR_ALL;
+    else
+        return 0;
+    return 1;
+}
+
+static int Runtime_ParseHz(const char *s, uint32_t *hz)
+{
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+
+    if (s == end || end == NULL || *end != '\0' ||
+        v < TRIG_AUTO_MIN_HZ || v > TRIG_AUTO_MAX_HZ)
+    {
+        return 0;
+    }
+    *hz = (uint32_t)v;
+    return 1;
+}
+
+static int Runtime_EnsureSensors(uint8_t sensor_mask)
+{
+    int ok = 1;
+
+    if ((sensor_mask & RT_SENSOR_QMC) != 0U && g_rt.qmc_initialized == 0U)
+    {
+        Sensor_QMC6309_Init_All();
+        if (Sensor_QMC6309_GetCount() > 0U)
+            g_rt.qmc_initialized = 1U;
+        else
+            ok = 0;
+    }
+
+    if ((sensor_mask & RT_SENSOR_ICM) != 0U && g_rt.icm_initialized == 0U)
+    {
+        if (ICM42670_Init(&icm) == HAL_OK)
+            g_rt.icm_initialized = 1U;
+        else
+            ok = 0;
+    }
+
+    return ok;
+}
+
+static void Runtime_SendStatus(void)
+{
+    char line[220];
+    snprintf(line, sizeof(line),
+             "OK STATUS strategy=%s sensors=%s mask=0x%02X qmc_target_hz=%u icm_target_hz=%u trigger_hz=%lu init=QMC:%u,ICM:%u frames=QMC:%lu,ICM:%lu skipped=%lu errors=%lu",
+             Runtime_StrategyName(g_rt.strategy),
+             Runtime_SensorName(g_rt.sensor_mask),
+             g_rt.sensor_mask,
+             QMC_ARRAY_OUTPUT_HZ,
+             ICM_OUTPUT_HZ,
+             (unsigned long)g_rt.trigger_hz,
+             g_rt.qmc_initialized,
+             g_rt.icm_initialized,
+             (unsigned long)g_qmc_frames,
+             (unsigned long)g_icm_frames,
+             (unsigned long)g_skipped,
+             (unsigned long)g_errors);
+    Runtime_SendLine(line);
+}
+
+static void Runtime_SetIdle(void)
+{
+    g_rt.strategy = RT_STRATEGY_IDLE;
+    g_rt.sensor_mask = 0U;
+    g_rt.manual_trigger_pending = 0U;
+    g_rt.next_qmc_cycle = 0U;
+    g_rt.next_icm_cycle = 0U;
+    g_rt.next_trigger_cycle = 0U;
+}
+
+static void Runtime_SetMode(runtime_strategy_t strategy, uint8_t sensor_mask, uint32_t hz)
+{
+    g_rt.strategy = strategy;
+    g_rt.sensor_mask = sensor_mask;
+    g_rt.trigger_hz = hz;
+    g_rt.manual_trigger_pending = 0U;
+    g_rt.next_qmc_cycle = 0U;
+    g_rt.next_icm_cycle = 0U;
+    g_rt.next_trigger_cycle = 0U;
+}
+
+static void Runtime_HandleCommand(char *line)
+{
+    char *tok[4] = {0};
+    int ntok = 0;
+
+    Runtime_Uppercase(line);
+    for (char *p = strtok(line, " \t"); p != NULL && ntok < 4; p = strtok(NULL, " \t"))
+        tok[ntok++] = p;
+
+    if (ntok == 0)
+        return;
+    if (strcmp(tok[0], "STATUS") == 0)
+    {
+        Runtime_SendStatus();
+        return;
+    }
+    if (strcmp(tok[0], "MODE") == 0)
+    {
+        runtime_strategy_t strategy;
+        uint8_t mask;
+        uint32_t hz = g_rt.trigger_hz;
+
+        if (ntok >= 2 && strcmp(tok[1], "IDLE") == 0)
+        {
+            Runtime_SetIdle();
+            Runtime_SendLine("OK MODE IDLE");
+            return;
+        }
+        if (ntok < 3)
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_MODE");
+            return;
+        }
+        if (strcmp(tok[1], "CONT") == 0)
+            strategy = RT_STRATEGY_CONT;
+        else if (strcmp(tok[1], "TRIG") == 0)
+            strategy = RT_STRATEGY_TRIG;
+        else if (strcmp(tok[1], "TRIG_AUTO") == 0)
+        {
+            strategy = RT_STRATEGY_TRIG_AUTO;
+            hz = TRIG_AUTO_DEFAULT_HZ;
+        }
+        else
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_MODE");
+            return;
+        }
+        if (!Runtime_ParseSensors(tok[2], &mask))
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_SENSOR");
+            return;
+        }
+        if (strategy == RT_STRATEGY_TRIG_AUTO && ntok >= 4 && !Runtime_ParseHz(tok[3], &hz))
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_RATE");
+            return;
+        }
+        if (!Runtime_EnsureSensors(mask))
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR INIT");
+            return;
+        }
+        Runtime_SetMode(strategy, mask, hz);
+        char out[72];
+        snprintf(out, sizeof(out), "OK MODE %s %s %lu",
+                 Runtime_StrategyName(strategy), Runtime_SensorName(mask), (unsigned long)hz);
+        Runtime_SendLine(out);
+        return;
+    }
+    if (strcmp(tok[0], "RATE") == 0)
+    {
+        uint32_t hz;
+        if (ntok < 2 || !Runtime_ParseHz(tok[1], &hz) || g_rt.strategy != RT_STRATEGY_TRIG_AUTO)
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_RATE");
+            return;
+        }
+        g_rt.trigger_hz = hz;
+        g_rt.next_trigger_cycle = 0U;
+        Runtime_SendLine("OK RATE");
+        return;
+    }
+    if (strcmp(tok[0], "TRIG") == 0)
+    {
+        if (g_rt.strategy != RT_STRATEGY_TRIG && g_rt.strategy != RT_STRATEGY_TRIG_AUTO)
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_MODE");
+            return;
+        }
+        g_rt.manual_trigger_pending = 1U;
+        Runtime_SendLine("OK TRIG");
+        return;
+    }
+
+    Runtime_MarkError();
+    Runtime_SendLine("ERR UNKNOWN");
+}
+
+static void Runtime_ProcessCommands(void)
+{
+    char line[128];
+    while (USB_CDC_ReadLine(line, sizeof(line)) != 0)
+    {
+        Runtime_HandleCommand(line);
+    }
+}
+
+static void Runtime_ReadQMC(uint8_t *frame, size_t frame_size)
+{
+    if (!USB_Wait_TxReady(100U))
+        return;
+    int n = Sensor_QMC6309_ReadArrayToBinary(frame, frame_size, &g_binary_seq,
+                                             &g_qmc_frames, &g_skipped, &g_errors);
+    if (n > 0)
+    {
+        USB_Send_Raw(frame, (uint16_t)n);
+        Runtime_MarkActivity();
+    }
+}
+
+static void Runtime_ReadICM(uint8_t *frame, size_t frame_size)
+{
+    if (!USB_Wait_TxReady(100U))
+        return;
+    int n = ICM42670_ReadToBinary(&icm, frame, frame_size, &g_binary_seq,
+                                  &g_icm_frames, &g_skipped, &g_errors);
+    if (n > 0)
+    {
+        USB_Send_Raw(frame, (uint16_t)n);
+        Runtime_MarkActivity();
+    }
+}
+
+static void Runtime_SendStatsIfDue(uint8_t *frame, size_t frame_size)
+{
+    uint32_t now = HAL_GetTick();
+    size_t off = 0;
+
+    if (g_rt.strategy == RT_STRATEGY_IDLE || (now - g_last_stats_ms) < 1000U)
+        return;
+    if (!USB_Wait_TxReady(100U))
+        return;
+    if (BinaryWriter_AppendStats(frame, frame_size, &off, g_binary_seq++, now,
+                                 g_qmc_frames, g_icm_frames, g_skipped, g_errors))
+    {
+        USB_Send_Raw(frame, (uint16_t)off);
+    }
+    g_last_stats_ms = now;
 }
 
 /* USER CODE END 0 */
@@ -117,6 +622,7 @@ int main(void)
 
     /* Configure the system clock */
     SystemClock_Config();
+    Main_DWT_Init();
 
     /* USER CODE BEGIN SysInit */
 
@@ -136,19 +642,9 @@ int main(void)
     HAL_GPIO_WritePin(LEDG_GPIO_Port, LEDG_Pin, GPIO_PIN_SET);
     HAL_GPIO_WritePin(LEDB_GPIO_Port, LEDB_Pin, GPIO_PIN_SET);
 
-    HAL_Delay(5000);
-
-    Sensor_QMC6309_Init_All();
-    if (ICM42670_Init(&icm) != HAL_OK)
-    {
-        printf("ICM init FAILED\r\n");
-        HAL_GPIO_WritePin(LEDR_GPIO_Port, LEDR_Pin, GPIO_PIN_RESET); // 红灯亮
-        Error_Handler();
-    }
-    else
-    {
-        printf("ICM init OK (WHO=0x67)\r\n");
-    }
+    HAL_Delay(500);
+    Runtime_SetIdle();
+    Runtime_SendLine("OK BOOT IDLE");
 
     /* USER CODE END 2 */
 
@@ -157,57 +653,50 @@ int main(void)
 
     while (1)
     {
-        // 读取QMC6309磁力计数据 (所有通道)
-        // for (uint8_t ch = 1; ch < 7; ch++)
-        // {
-        //     Sensor_QMC6309_ReadAndPrint(&hi2c1, 1 << ch);
-        //     Sensor_QMC6309_ReadAndPrint(&hi2c2, 1 << ch);
-        // }
+        static uint8_t binary_frame[512];
 
-        // 读取ICM42670陀螺仪和加速度计数据
-        // ICM42670_ReadAndPrint(&icm);
+        Runtime_ProcessCommands();
 
-        // 聚合所有传感器数据，一次性发送
-        static char pkt[2048];
-        size_t off = 0;
-        // QMC6309: I2C1 ch1..6, I2C2 ch1..6
-        for (uint8_t ch = 1; ch < 7; ch++)
+        if (g_rt.strategy == RT_STRATEGY_CONT)
         {
-            char line[96];
-            int n = Sensor_QMC6309_ReadToCSV(&hi2c1, (uint8_t)(1u << ch), line, sizeof(line));
-            if (n > 0 && off + (size_t)n < sizeof(pkt))
+            if ((g_rt.sensor_mask & RT_SENSOR_QMC) != 0U &&
+                Main_DWT_Due(&g_rt.next_qmc_cycle, SystemCoreClock / QMC_ARRAY_OUTPUT_HZ))
             {
-                memcpy(pkt + off, line, (size_t)n);
-                off += (size_t)n;
+                Runtime_ReadQMC(binary_frame, sizeof(binary_frame));
             }
-            n = Sensor_QMC6309_ReadToCSV(&hi2c2, (uint8_t)(1u << ch), line, sizeof(line));
-            if (n > 0 && off + (size_t)n < sizeof(pkt))
+            if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U &&
+                Main_DWT_Due(&g_rt.next_icm_cycle, SystemCoreClock / ICM_OUTPUT_HZ))
             {
-                memcpy(pkt + off, line, (size_t)n);
-                off += (size_t)n;
+                Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }
         }
-        // ICM42670: 原始一行
+        else if (g_rt.strategy == RT_STRATEGY_TRIG)
         {
-            char line[128];
-            icm42670_raw_t d;
-            if (ICM42670_ReadRaw(&icm, &d) == HAL_OK)
+            if (g_rt.manual_trigger_pending != 0U)
             {
-                int n = snprintf(line, sizeof(line), "ICM,%lu,%d,%d,%d,%d,%d,%d,%d\r\n",
-                                 (unsigned long)HAL_GetTick(), d.ax, d.ay, d.az, d.gx, d.gy, d.gz, d.temp);
-                if (n > 0 && off + (size_t)n < sizeof(pkt))
-                {
-                    memcpy(pkt + off, line, (size_t)n);
-                    off += (size_t)n;
-                }
+                g_rt.manual_trigger_pending = 0U;
+                if ((g_rt.sensor_mask & RT_SENSOR_QMC) != 0U)
+                    Runtime_ReadQMC(binary_frame, sizeof(binary_frame));
+                if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U)
+                    Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }
         }
-        if (off > 0)
+        else if (g_rt.strategy == RT_STRATEGY_TRIG_AUTO)
         {
-            CDC_Transmit_FS((uint8_t *)pkt, (uint16_t)off);
+            uint32_t period_cycles = SystemCoreClock / g_rt.trigger_hz;
+            if (g_rt.manual_trigger_pending != 0U ||
+                Main_DWT_Due(&g_rt.next_trigger_cycle, period_cycles))
+            {
+                g_rt.manual_trigger_pending = 0U;
+                if ((g_rt.sensor_mask & RT_SENSOR_QMC) != 0U)
+                    Runtime_ReadQMC(binary_frame, sizeof(binary_frame));
+                if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U)
+                    Runtime_ReadICM(binary_frame, sizeof(binary_frame));
+            }
         }
 
-        HAL_GPIO_TogglePin(LEDG_GPIO_Port, LEDG_Pin);
+        Runtime_SendStatsIfDue(binary_frame, sizeof(binary_frame));
+        Runtime_UpdateLed();
     }
     /* USER CODE END WHILE */
 
