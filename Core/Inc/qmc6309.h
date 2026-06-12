@@ -22,6 +22,9 @@ typedef struct {
 HAL_StatusTypeDef QMC6309_Init(QMC6309_t *q, I2C_HandleTypeDef *hi2c, uint8_t addr7);
 HAL_StatusTypeDef QMC6309_ReadMagData(QMC6309_t *q, QMC6309_MagData_t *out);
 HAL_StatusTypeDef QMC6309_ReadStatus(QMC6309_t *q, uint8_t *status);
+HAL_StatusTypeDef QMC6309_SetContinuousMode(QMC6309_t *q);
+HAL_StatusTypeDef QMC6309_TriggerSingle(QMC6309_t *q);
+HAL_StatusTypeDef QMC6309_TriggerSingleOnBus(I2C_HandleTypeDef *hi2c, uint8_t addr7);
 uint8_t QMC6309_IsDataReady(QMC6309_t *q);
 
 #endif

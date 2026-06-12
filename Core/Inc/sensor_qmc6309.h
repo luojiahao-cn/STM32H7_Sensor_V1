@@ -28,6 +28,8 @@ int Sensor_QMC6309_ReadToCSV(I2C_HandleTypeDef *hi2c, uint8_t tca_ch_mask,
 							 char *out_line, size_t out_size);
 
 uint8_t Sensor_QMC6309_GetCount(void);
+HAL_StatusTypeDef Sensor_QMC6309_SetContinuous_All(void);
+HAL_StatusTypeDef Sensor_QMC6309_TriggerSingle_Broadcast_All(void);
 int Sensor_QMC6309_ReadArray(qmc6309_sample_t *samples, uint8_t max_samples);
 int Sensor_QMC6309_ReadArrayToBinary(uint8_t *out, size_t out_size, uint32_t *seq,
 									 uint32_t *frames, uint32_t *skipped,

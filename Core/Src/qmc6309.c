@@ -47,6 +47,11 @@ static HAL_StatusTypeDef rN_fast(QMC6309_t *q, uint8_t reg, uint8_t *buf, uint16
     return HAL_I2C_Mem_Read(q->hi2c, (q->addr7 << 1), reg, I2C_MEMADD_SIZE_8BIT, buf, n, 10);
 }
 
+static uint8_t qmc_ctrl1_for_mode(uint8_t mode)
+{
+    return (uint8_t)(QMC_OSR2(0x03) | QMC_OSR1(0x00) | (mode & 0x03U));
+}
+
 HAL_StatusTypeDef QMC6309_Init(QMC6309_t *dev, I2C_HandleTypeDef *i2c, uint8_t addr)
 {
     dev->hi2c = i2c;
@@ -64,17 +69,33 @@ HAL_StatusTypeDef QMC6309_Init(QMC6309_t *dev, I2C_HandleTypeDef *i2c, uint8_t a
     if (w8(dev, QMC_REG_CTRL2, 0x00) != HAL_OK)
         return HAL_ERROR;
 
-    // 3) 配置最高速率：ODR=200Hz，RNG=±8G
-    uint8_t ctrl2 = QMC_ODR(0x04) | QMC_RNG(0x02);
+    // 3) 配置最高速率：ODR=200Hz，RNG=±32G
+    uint8_t ctrl2 = QMC_ODR(0x04) | QMC_RNG(0x00);
     if (w8(dev, QMC_REG_CTRL2, ctrl2) != HAL_OK)
         return HAL_ERROR;
 
     // 4) 配置连续模式，最佳OSR设置
-    uint8_t ctrl1 = QMC_OSR2(0x03) | QMC_OSR1(0x00) | QMC_MODE_CONTINUOUS;
+    uint8_t ctrl1 = qmc_ctrl1_for_mode(QMC_MODE_CONTINUOUS);
     if (w8(dev, QMC_REG_CTRL1, ctrl1) != HAL_OK)
         return HAL_ERROR;
 
     return HAL_OK;
+}
+
+HAL_StatusTypeDef QMC6309_SetContinuousMode(QMC6309_t *q)
+{
+    return w8(q, QMC_REG_CTRL1, qmc_ctrl1_for_mode(QMC_MODE_CONTINUOUS));
+}
+
+HAL_StatusTypeDef QMC6309_TriggerSingle(QMC6309_t *q)
+{
+    return w8(q, QMC_REG_CTRL1, qmc_ctrl1_for_mode(QMC_MODE_SINGLE));
+}
+
+HAL_StatusTypeDef QMC6309_TriggerSingleOnBus(I2C_HandleTypeDef *hi2c, uint8_t addr7)
+{
+    uint8_t buf[2] = {QMC_REG_CTRL1, qmc_ctrl1_for_mode(QMC_MODE_SINGLE)};
+    return HAL_I2C_Master_Transmit(hi2c, (uint16_t)(addr7 << 1), buf, sizeof(buf), 10);
 }
 
 HAL_StatusTypeDef QMC6309_ReadMagData(QMC6309_t *dev, QMC6309_MagData_t *data)

@@ -98,6 +98,7 @@ static void MPU_Config(void);
 #define TRIG_AUTO_DEFAULT_HZ 100U
 #define TRIG_AUTO_MIN_HZ 1U
 #define TRIG_AUTO_MAX_HZ 500U
+#define QMC_TRIGGER_SETTLE_MS 5U
 #define LED_ACTIVE GPIO_PIN_RESET
 #define LED_INACTIVE GPIO_PIN_SET
 #define LED_ACTIVITY_MS 80U
@@ -373,7 +374,7 @@ static int Runtime_ParseHz(const char *s, uint32_t *hz)
     return 1;
 }
 
-static int Runtime_EnsureSensors(uint8_t sensor_mask)
+static int Runtime_EnsureSensors(uint8_t sensor_mask, runtime_strategy_t strategy)
 {
     int ok = 1;
 
@@ -391,6 +392,13 @@ static int Runtime_EnsureSensors(uint8_t sensor_mask)
         if (ICM42670_Init(&icm) == HAL_OK)
             g_rt.icm_initialized = 1U;
         else
+            ok = 0;
+    }
+
+    if (ok != 0 && (sensor_mask & RT_SENSOR_QMC) != 0U &&
+        strategy == RT_STRATEGY_CONT)
+    {
+        if (Sensor_QMC6309_SetContinuous_All() != HAL_OK)
             ok = 0;
     }
 
@@ -499,7 +507,7 @@ static void Runtime_HandleCommand(char *line)
             Runtime_SendLine("ERR BAD_RATE");
             return;
         }
-        if (!Runtime_EnsureSensors(mask))
+        if (!Runtime_EnsureSensors(mask, strategy))
         {
             Runtime_MarkError();
             Runtime_SendLine("ERR INIT");
@@ -563,6 +571,22 @@ static void Runtime_ReadQMC(uint8_t *frame, size_t frame_size)
         USB_Send_Raw(frame, (uint16_t)n);
         Runtime_MarkActivity();
     }
+}
+
+static void Runtime_TriggerQMCAndRead(uint8_t *frame, size_t frame_size)
+{
+    if ((g_rt.sensor_mask & RT_SENSOR_QMC) == 0U)
+        return;
+    if (!USB_Wait_TxReady(100U))
+        return;
+    if (Sensor_QMC6309_TriggerSingle_Broadcast_All() != HAL_OK)
+    {
+        g_errors++;
+        Runtime_MarkError();
+        return;
+    }
+    HAL_Delay(QMC_TRIGGER_SETTLE_MS);
+    Runtime_ReadQMC(frame, frame_size);
 }
 
 static void Runtime_ReadICM(uint8_t *frame, size_t frame_size)
@@ -675,8 +699,7 @@ int main(void)
             if (g_rt.manual_trigger_pending != 0U)
             {
                 g_rt.manual_trigger_pending = 0U;
-                if ((g_rt.sensor_mask & RT_SENSOR_QMC) != 0U)
-                    Runtime_ReadQMC(binary_frame, sizeof(binary_frame));
+                Runtime_TriggerQMCAndRead(binary_frame, sizeof(binary_frame));
                 if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U)
                     Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }
@@ -688,8 +711,7 @@ int main(void)
                 Main_DWT_Due(&g_rt.next_trigger_cycle, period_cycles))
             {
                 g_rt.manual_trigger_pending = 0U;
-                if ((g_rt.sensor_mask & RT_SENSOR_QMC) != 0U)
-                    Runtime_ReadQMC(binary_frame, sizeof(binary_frame));
+                Runtime_TriggerQMCAndRead(binary_frame, sizeof(binary_frame));
                 if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U)
                     Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }

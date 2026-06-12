@@ -52,9 +52,9 @@ Modes:
 
 ```text
 IDLE       no sensor stream
-CONT       continuous output at target rates
-TRIG       one output set per TRIG command
-TRIG_AUTO  firmware-triggered QMC/ICM output at trigger_hz
+CONT       continuous QMC mode, sequential readout at target rates
+TRIG       broadcast QMC single-shot trigger, then sequential readout
+TRIG_AUTO  timer-driven broadcast QMC trigger, then sequential readout
 ```
 
 `TRIG_AUTO` accepts `1..500 Hz`; default is `100 Hz`.
@@ -161,3 +161,20 @@ skipped/errors:       0/0
 The QMC6309 driver is configured for 200 Hz ODR, so streaming the full QMC array
 above 200 Hz would mainly reread old samples unless the sensor configuration is
 changed.
+
+## QMC Trigger Semantics
+
+`CONT` and `TRIG` use different QMC paths.
+
+In `CONT`, each QMC6309 stays in continuous mode. The firmware reads the 12
+sensors sequentially through the TCA9548 multiplexers.
+
+In `TRIG` and `TRIG_AUTO`, the firmware first opens TCA channels `1..6` on each
+I2C bus and writes the QMC6309 single-shot mode command to address `0x7C`. This
+broadcasts the trigger to the six same-address sensors behind each mux. The
+firmware then waits 5 ms for conversion and reads the 12 sensors back
+sequentially.
+
+This is a near-synchronous trigger. It is not a strict hardware simultaneous
+sample because I2C1 and I2C2 are still written sequentially and readback is
+muxed.

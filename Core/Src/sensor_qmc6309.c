@@ -20,6 +20,7 @@ extern void USB_Send_String(char *str);
 #define QMC_ADDR_7B 0x7C      // QMC6309 固定 7-bit 地址
 #define QMC_ADDR_8B (QMC_ADDR_7B << 1)
 #define QMC_TOTAL_NUM 12      // 总共12个QMC
+#define QMC_TCA_ACTIVE_MASK 0x7EU
 
 typedef struct {
     QMC6309_t qmc;
@@ -105,6 +106,48 @@ uint8_t Sensor_QMC6309_GetCount(void)
             count++;
     }
     return count;
+}
+
+HAL_StatusTypeDef Sensor_QMC6309_SetContinuous_All(void)
+{
+    HAL_StatusTypeDef status = HAL_OK;
+
+    for (uint8_t i = 0; i < QMC_TOTAL_NUM; i++)
+    {
+        if (g_qmc_list[i].inited)
+        {
+            if (qmc_select_bus(g_qmc_list[i].i2c, g_qmc_list[i].tca_ch_mask) != HAL_OK ||
+                QMC6309_SetContinuousMode(&g_qmc_list[i].qmc) != HAL_OK)
+            {
+                status = HAL_ERROR;
+            }
+        }
+    }
+
+    (void)TCA9548_Select(&hi2c1, TCA_ADDR_7B, 0U);
+    (void)TCA9548_Select(&hi2c2, TCA_ADDR_7B, 0U);
+    return status;
+}
+
+HAL_StatusTypeDef Sensor_QMC6309_TriggerSingle_Broadcast_All(void)
+{
+    HAL_StatusTypeDef status = HAL_OK;
+
+    if (TCA9548_Select(&hi2c1, TCA_ADDR_7B, QMC_TCA_ACTIVE_MASK) != HAL_OK ||
+        QMC6309_TriggerSingleOnBus(&hi2c1, QMC_ADDR_7B) != HAL_OK)
+    {
+        status = HAL_ERROR;
+    }
+
+    if (TCA9548_Select(&hi2c2, TCA_ADDR_7B, QMC_TCA_ACTIVE_MASK) != HAL_OK ||
+        QMC6309_TriggerSingleOnBus(&hi2c2, QMC_ADDR_7B) != HAL_OK)
+    {
+        status = HAL_ERROR;
+    }
+
+    (void)TCA9548_Select(&hi2c1, TCA_ADDR_7B, 0U);
+    (void)TCA9548_Select(&hi2c2, TCA_ADDR_7B, 0U);
+    return status;
 }
 
 // 轮询读取一次（独立访问每个QMC实例）

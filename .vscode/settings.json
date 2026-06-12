@@ -1,10 +1,14 @@
 {
-    "files.associations": {
-        "*.cpp": "objective-cpp",
-        "gpio.h": "c",
-        "stm32h7xx_hal_def.h": "c",
-        "string.h": "c",
-        "qmc6309.h": "c",
-        "stm32h7xx_hal.h": "c"
-    }
+  "files.associations": {
+    "*.cpp": "objective-cpp",
+    "gpio.h": "c",
+    "stm32h7xx_hal_def.h": "c",
+    "string.h": "c",
+    "qmc6309.h": "c",
+    "stm32h7xx_hal.h": "c"
+  },
+  "cmake.cmakePath": "cube-cmake",
+  "cmake.configureArgs": ["-DCMAKE_COMMAND=cube-cmake"],
+  "cmake.preferredGenerators": ["Ninja"],
+  "stm32cube-ide-clangd.path": "cube"
 }
