@@ -95,9 +95,15 @@ static void MPU_Config(void);
 
 #define QMC_ARRAY_OUTPUT_HZ 200U
 #define ICM_OUTPUT_HZ 200U
+#define MAGGRAD_PROJECT_NAME "MagGrad"
+#define MAGGRAD_BOARD_NAME "MagGrad_QMC_V1"
+#define MAGGRAD_PROTOCOL_NAME "maggrad_binary_v1"
+#define CONT_DEFAULT_HZ QMC_ARRAY_OUTPUT_HZ
 #define TRIG_AUTO_DEFAULT_HZ 100U
 #define TRIG_AUTO_MIN_HZ 1U
 #define TRIG_AUTO_MAX_HZ 500U
+#define RUNTIME_RATE_MIN_HZ 1U
+#define RUNTIME_RATE_MAX_HZ 1000U
 #define QMC_TRIGGER_SETTLE_MS 5U
 #define LED_ACTIVE GPIO_PIN_RESET
 #define LED_INACTIVE GPIO_PIN_SET
@@ -111,6 +117,12 @@ typedef enum {
     RT_STRATEGY_TRIG,
     RT_STRATEGY_TRIG_AUTO
 } runtime_strategy_t;
+
+typedef enum {
+    RT_PROFILE_AUTO = 0,
+    RT_PROFILE_LOW_NOISE,
+    RT_PROFILE_STABLE
+} runtime_profile_t;
 
 #define RT_SENSOR_QMC 0x01U
 #define RT_SENSOR_ICM 0x02U
@@ -126,12 +138,28 @@ typedef struct {
     uint8_t qmc_initialized;
     uint8_t icm_initialized;
     uint8_t manual_trigger_pending;
+    uint32_t target_hz;
+    uint32_t icm_hz;
+    runtime_profile_t requested_profile;
+    runtime_profile_t active_profile;
+    char profile_status[16];
+    char profile_id[40];
+    char fallback_from[16];
+    char warning[40];
 } runtime_state_t;
 
 static runtime_state_t g_rt = {
     .strategy = RT_STRATEGY_IDLE,
     .sensor_mask = 0U,
-    .trigger_hz = TRIG_AUTO_DEFAULT_HZ
+    .trigger_hz = TRIG_AUTO_DEFAULT_HZ,
+    .target_hz = CONT_DEFAULT_HZ,
+    .icm_hz = ICM_OUTPUT_HZ,
+    .requested_profile = RT_PROFILE_AUTO,
+    .active_profile = RT_PROFILE_LOW_NOISE,
+    .profile_status = "low_noise",
+    .profile_id = "qmc_odr200_osr_current",
+    .fallback_from = "NONE",
+    .warning = "NONE"
 };
 
 extern USBD_HandleTypeDef hUsbDeviceFS;
@@ -248,7 +276,7 @@ static int Main_DWT_Due(uint32_t *next_cycle, uint32_t period_cycles)
 
 static void Runtime_SendLine(const char *line)
 {
-    char out[160];
+    char out[512];
     int n = snprintf(out, sizeof(out), "%s\r\n", line);
     if (n > 0)
     {
@@ -337,6 +365,17 @@ static const char *Runtime_SensorName(uint8_t mask)
     }
 }
 
+static const char *Runtime_ProfileName(runtime_profile_t profile)
+{
+    switch (profile)
+    {
+    case RT_PROFILE_AUTO: return "AUTO";
+    case RT_PROFILE_LOW_NOISE: return "LOW_NOISE";
+    case RT_PROFILE_STABLE: return "STABLE";
+    default: return "?";
+    }
+}
+
 static void Runtime_Uppercase(char *s)
 {
     while (*s != '\0')
@@ -353,7 +392,7 @@ static int Runtime_ParseSensors(const char *s, uint8_t *mask)
         *mask = RT_SENSOR_QMC;
     else if (strcmp(s, "ICM") == 0 || strcmp(s, "IMU") == 0)
         *mask = RT_SENSOR_ICM;
-    else if (strcmp(s, "ALL") == 0)
+    else if (strcmp(s, "QMC_ICM") == 0 || strcmp(s, "MAG_ICM") == 0 || strcmp(s, "ALL") == 0)
         *mask = RT_SENSOR_ALL;
     else
         return 0;
@@ -366,12 +405,51 @@ static int Runtime_ParseHz(const char *s, uint32_t *hz)
     unsigned long v = strtoul(s, &end, 10);
 
     if (s == end || end == NULL || *end != '\0' ||
-        v < TRIG_AUTO_MIN_HZ || v > TRIG_AUTO_MAX_HZ)
+        v < RUNTIME_RATE_MIN_HZ || v > RUNTIME_RATE_MAX_HZ)
     {
         return 0;
     }
     *hz = (uint32_t)v;
     return 1;
+}
+
+static int Runtime_ParseProfile(const char *s, runtime_profile_t *profile)
+{
+    if (strcmp(s, "AUTO") == 0)
+        *profile = RT_PROFILE_AUTO;
+    else if (strcmp(s, "LOW_NOISE") == 0)
+        *profile = RT_PROFILE_LOW_NOISE;
+    else if (strcmp(s, "STABLE") == 0)
+        *profile = RT_PROFILE_STABLE;
+    else
+        return 0;
+    return 1;
+}
+
+static void Runtime_ClearWarning(void)
+{
+    strncpy(g_rt.warning, "NONE", sizeof(g_rt.warning));
+    strncpy(g_rt.fallback_from, "NONE", sizeof(g_rt.fallback_from));
+    strncpy(g_rt.profile_status, "low_noise", sizeof(g_rt.profile_status));
+}
+
+static void Runtime_SelectProfile(uint8_t sensor_mask, uint32_t hz)
+{
+    (void)sensor_mask;
+    g_rt.active_profile = (g_rt.requested_profile == RT_PROFILE_STABLE)
+        ? RT_PROFILE_STABLE
+        : RT_PROFILE_LOW_NOISE;
+    if (g_rt.active_profile == RT_PROFILE_STABLE || hz > 200U)
+    {
+        strncpy(g_rt.profile_id, "qmc_stable_current", sizeof(g_rt.profile_id));
+        strncpy(g_rt.profile_status, "unverified", sizeof(g_rt.profile_status));
+        g_rt.active_profile = RT_PROFILE_STABLE;
+    }
+    else
+    {
+        strncpy(g_rt.profile_id, "qmc_odr200_osr_current", sizeof(g_rt.profile_id));
+        strncpy(g_rt.profile_status, "unverified", sizeof(g_rt.profile_status));
+    }
 }
 
 static int Runtime_EnsureSensors(uint8_t sensor_mask, runtime_strategy_t strategy)
@@ -407,15 +485,21 @@ static int Runtime_EnsureSensors(uint8_t sensor_mask, runtime_strategy_t strateg
 
 static void Runtime_SendStatus(void)
 {
-    char line[220];
+    char line[320];
     snprintf(line, sizeof(line),
-             "OK STATUS strategy=%s sensors=%s mask=0x%02X qmc_target_hz=%u icm_target_hz=%u trigger_hz=%lu init=QMC:%u,ICM:%u frames=QMC:%lu,ICM:%lu skipped=%lu errors=%lu",
+             "OK STATUS strategy=%s sensors=%s mask=0x%02X target_hz=%lu actual_hz=%lu icm_hz=%lu icm_actual_hz=%lu profile=%s profile_id=%s profile_status=%s fallback_from=%s warning=%s init=QMC:%u,ICM:%u frames=QMC:%lu,ICM:%lu skipped=%lu errors=%lu",
              Runtime_StrategyName(g_rt.strategy),
              Runtime_SensorName(g_rt.sensor_mask),
              g_rt.sensor_mask,
-             QMC_ARRAY_OUTPUT_HZ,
-             ICM_OUTPUT_HZ,
-             (unsigned long)g_rt.trigger_hz,
+             (unsigned long)g_rt.target_hz,
+             (unsigned long)g_rt.target_hz,
+             (unsigned long)g_rt.icm_hz,
+             (unsigned long)g_rt.icm_hz,
+             Runtime_ProfileName(g_rt.active_profile),
+             g_rt.profile_id,
+             g_rt.profile_status,
+             g_rt.fallback_from,
+             g_rt.warning,
              g_rt.qmc_initialized,
              g_rt.icm_initialized,
              (unsigned long)g_qmc_frames,
@@ -440,6 +524,7 @@ static void Runtime_SetMode(runtime_strategy_t strategy, uint8_t sensor_mask, ui
     g_rt.strategy = strategy;
     g_rt.sensor_mask = sensor_mask;
     g_rt.trigger_hz = hz;
+    g_rt.target_hz = hz;
     g_rt.manual_trigger_pending = 0U;
     g_rt.next_qmc_cycle = 0U;
     g_rt.next_icm_cycle = 0U;
@@ -460,6 +545,33 @@ static void Runtime_HandleCommand(char *line)
     if (strcmp(tok[0], "STATUS") == 0)
     {
         Runtime_SendStatus();
+        return;
+    }
+    if (strcmp(tok[0], "INFO") == 0)
+    {
+        Runtime_SendLine("OK INFO project=" MAGGRAD_PROJECT_NAME " board=" MAGGRAD_BOARD_NAME " protocol=" MAGGRAD_PROTOCOL_NAME " sensors=QMC,ICM");
+        return;
+    }
+    if (strcmp(tok[0], "CAPS") == 0)
+    {
+        Runtime_SendLine("OK CAPS profiles=AUTO,LOW_NOISE,STABLE cont_hz=1..1000 trig_auto_hz=1..500 qmc_profiles=qmc_odr200_osr_current:1..200:unverified,qmc_stable_current:201..500:unverified icm_profile=low_noise");
+        return;
+    }
+    if (strcmp(tok[0], "PROFILE") == 0)
+    {
+        runtime_profile_t profile;
+        if (ntok < 2 || !Runtime_ParseProfile(tok[1], &profile))
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_PROFILE");
+            return;
+        }
+        g_rt.requested_profile = profile;
+        Runtime_ClearWarning();
+        Runtime_SelectProfile(g_rt.sensor_mask, g_rt.target_hz);
+        char out[64];
+        snprintf(out, sizeof(out), "OK PROFILE %s", Runtime_ProfileName(profile));
+        Runtime_SendLine(out);
         return;
     }
     if (strcmp(tok[0], "MODE") == 0)
@@ -501,16 +613,26 @@ static void Runtime_HandleCommand(char *line)
             Runtime_SendLine("ERR BAD_SENSOR");
             return;
         }
-        if (strategy == RT_STRATEGY_TRIG_AUTO && ntok >= 4 && !Runtime_ParseHz(tok[3], &hz))
+        if ((strategy == RT_STRATEGY_CONT || strategy == RT_STRATEGY_TRIG_AUTO) &&
+            ntok >= 4 && !Runtime_ParseHz(tok[3], &hz))
         {
             Runtime_MarkError();
             Runtime_SendLine("ERR BAD_RATE");
             return;
         }
+        if (strategy == RT_STRATEGY_CONT && ntok < 4)
+            hz = g_rt.target_hz;
+        if (strategy == RT_STRATEGY_TRIG_AUTO && hz > TRIG_AUTO_MAX_HZ)
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_RATE");
+            return;
+        }
+        Runtime_SelectProfile(mask, hz);
         if (!Runtime_EnsureSensors(mask, strategy))
         {
             Runtime_MarkError();
-            Runtime_SendLine("ERR INIT");
+            Runtime_SendLine("ERR SENSOR_INIT");
             return;
         }
         Runtime_SetMode(strategy, mask, hz);
@@ -523,15 +645,43 @@ static void Runtime_HandleCommand(char *line)
     if (strcmp(tok[0], "RATE") == 0)
     {
         uint32_t hz;
-        if (ntok < 2 || !Runtime_ParseHz(tok[1], &hz) || g_rt.strategy != RT_STRATEGY_TRIG_AUTO)
+        if (ntok < 2 || !Runtime_ParseHz(tok[1], &hz) || g_rt.strategy == RT_STRATEGY_TRIG)
         {
             Runtime_MarkError();
             Runtime_SendLine("ERR BAD_RATE");
             return;
         }
+        if (g_rt.strategy == RT_STRATEGY_TRIG_AUTO && hz > TRIG_AUTO_MAX_HZ)
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_RATE");
+            return;
+        }
+        g_rt.target_hz = hz;
         g_rt.trigger_hz = hz;
         g_rt.next_trigger_cycle = 0U;
-        Runtime_SendLine("OK RATE");
+        g_rt.next_qmc_cycle = 0U;
+        Runtime_SelectProfile(g_rt.sensor_mask, hz);
+        char out[48];
+        snprintf(out, sizeof(out), "OK RATE %lu", (unsigned long)hz);
+        Runtime_SendLine(out);
+        return;
+    }
+
+    if (strcmp(tok[0], "ICM_RATE") == 0)
+    {
+        uint32_t hz;
+        if (ntok < 2 || !Runtime_ParseHz(tok[1], &hz))
+        {
+            Runtime_MarkError();
+            Runtime_SendLine("ERR BAD_RATE");
+            return;
+        }
+        g_rt.icm_hz = hz;
+        g_rt.next_icm_cycle = 0U;
+        char out[56];
+        snprintf(out, sizeof(out), "OK ICM_RATE %lu", (unsigned long)hz);
+        Runtime_SendLine(out);
         return;
     }
     if (strcmp(tok[0], "TRIG") == 0)
@@ -681,17 +831,19 @@ int main(void)
 
         Runtime_ProcessCommands();
 
+        if (g_rt.strategy != RT_STRATEGY_IDLE &&
+            (g_rt.sensor_mask & RT_SENSOR_ICM) != 0U &&
+            Main_DWT_Due(&g_rt.next_icm_cycle, SystemCoreClock / g_rt.icm_hz))
+        {
+            Runtime_ReadICM(binary_frame, sizeof(binary_frame));
+        }
+
         if (g_rt.strategy == RT_STRATEGY_CONT)
         {
             if ((g_rt.sensor_mask & RT_SENSOR_QMC) != 0U &&
-                Main_DWT_Due(&g_rt.next_qmc_cycle, SystemCoreClock / QMC_ARRAY_OUTPUT_HZ))
+                Main_DWT_Due(&g_rt.next_qmc_cycle, SystemCoreClock / g_rt.target_hz))
             {
                 Runtime_ReadQMC(binary_frame, sizeof(binary_frame));
-            }
-            if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U &&
-                Main_DWT_Due(&g_rt.next_icm_cycle, SystemCoreClock / ICM_OUTPUT_HZ))
-            {
-                Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }
         }
         else if (g_rt.strategy == RT_STRATEGY_TRIG)
@@ -700,8 +852,6 @@ int main(void)
             {
                 g_rt.manual_trigger_pending = 0U;
                 Runtime_TriggerQMCAndRead(binary_frame, sizeof(binary_frame));
-                if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U)
-                    Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }
         }
         else if (g_rt.strategy == RT_STRATEGY_TRIG_AUTO)
@@ -712,8 +862,6 @@ int main(void)
             {
                 g_rt.manual_trigger_pending = 0U;
                 Runtime_TriggerQMCAndRead(binary_frame, sizeof(binary_frame));
-                if ((g_rt.sensor_mask & RT_SENSOR_ICM) != 0U)
-                    Runtime_ReadICM(binary_frame, sizeof(binary_frame));
             }
         }
 

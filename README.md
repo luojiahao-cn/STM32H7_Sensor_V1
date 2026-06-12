@@ -1,6 +1,6 @@
-# STM32H7 Sensor V1
+# MagGrad QMC V1
 
-STM32H743 firmware for the QMC6309 magnetometer array and ICM42670 IMU board.
+STM32H743 MagGrad firmware for the QMC6309 magnetometer array and ICM42670 IMU board.
 The firmware uses USB CDC runtime commands and binary frames for high-rate
 streaming.
 
@@ -14,7 +14,7 @@ cmake --build build/codex-arm-debug
 
 /opt/ST/STM32CubeCLT_1.21.0/STM32CubeProgrammer/bin/STM32_Programmer_CLI \
   -c port=SWD mode=UR \
-  -w build/codex-arm-debug/STM32H7_Sensor_V1.elf \
+  -w build/codex-arm-debug/MagGrad_QMC_V1.elf \
   -v -rst
 ```
 
@@ -30,8 +30,11 @@ Supported commands:
 
 ```text
 STATUS
+INFO
+CAPS
+PROFILE AUTO|LOW_NOISE|STABLE
 MODE IDLE
-MODE CONT <sensors>
+MODE CONT <sensors> [hz]
 MODE TRIG <sensors>
 MODE TRIG_AUTO <sensors> <hz>
 RATE <hz>
@@ -57,16 +60,20 @@ TRIG       broadcast QMC single-shot trigger, then sequential readout
 TRIG_AUTO  timer-driven broadcast QMC trigger, then sequential readout
 ```
 
-`TRIG_AUTO` accepts `1..500 Hz`; default is `100 Hz`.
+`CONT` and `TRIG_AUTO` both accept runtime rate control. `MODE CONT <sensors> [hz]`
+sets the continuous output target; `MODE TRIG_AUTO <sensors> <hz>` sets the
+automatic trigger rate. `RATE <hz>` updates the current `CONT` or `TRIG_AUTO`
+mode. `TRIG_AUTO` accepts `1..500 Hz`; continuous mode accepts `1..1000 Hz`.
 
 Examples:
 
 ```text
 STATUS
-MODE CONT ALL
+MODE CONT ALL 200
 MODE CONT QMC
 MODE CONT ICM
 MODE TRIG_AUTO QMC 100
+PROFILE LOW_NOISE
 RATE 200
 TRIG
 MODE IDLE
